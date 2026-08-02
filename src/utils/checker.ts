@@ -1,4 +1,4 @@
-import type { PatternScheme, CheckResult, SchemeReadiness } from '../types'
+import type { PatternScheme, CheckResult, SchemeReadiness, ImportIssue } from '../types'
 import { MAX_SCHEMES_PER_BOX, MAX_ACTIVITY_DURATION } from '../constants'
 
 function hexToRgb(hex: string): { r: number; g: number; b: number } | null {
@@ -40,11 +40,29 @@ export function checkSingleScheme(scheme: PatternScheme): CheckResult[] {
     })
   }
 
+  if (!scheme.mainColor.hex || scheme.mainColor.hex.trim() === '') {
+    results.push({
+      id: `main-color-empty-${scheme.id}`,
+      type: 'error',
+      message: '主色 hex 值为空，颜色字段必须为 { name, hex } 且 hex 非空'
+    })
+  }
+
+  if (!scheme.secondaryColor.hex || scheme.secondaryColor.hex.trim() === '') {
+    results.push({
+      id: `sec-color-empty-${scheme.id}`,
+      type: 'error',
+      message: '辅色 hex 值为空，颜色字段必须为 { name, hex } 且 hex 非空'
+    })
+  }
+
   if (scheme.coatingCount === null || scheme.coatingCount <= 0) {
     results.push({
       id: `coating-missing-${scheme.id}`,
       type: 'error',
-      message: '罩面次数未填写或无效'
+      message: scheme.coatingCount === 0
+        ? '罩面次数为 0，漆艺方案必须至少罩面 1 次'
+        : '罩面次数未填写或无效'
     })
   }
 
@@ -56,18 +74,38 @@ export function checkSingleScheme(scheme: PatternScheme): CheckResult[] {
     })
   }
 
+  const stepNumbers = scheme.stepNotes.map(s => s.step)
+  const expectedSteps = Array.from({ length: scheme.stepNotes.length }, (_, i) => i + 1)
+  const hasStepOrderIssue = stepNumbers.some((n, i) => n !== expectedSteps[i])
+  if (hasStepOrderIssue) {
+    results.push({
+      id: `step-order-${scheme.id}`,
+      type: 'error',
+      message: `工艺步骤序号乱序：当前 [${stepNumbers.join(', ')}]，应为 [${expectedSteps.join(', ')}]`
+    })
+  }
+
+  const hasEmptyStepTitle = scheme.stepNotes.some(s => !s.title.trim())
+  if (hasEmptyStepTitle) {
+    results.push({
+      id: `step-title-empty-${scheme.id}`,
+      type: 'warning',
+      message: '存在工艺步骤标题为空，请补充完整'
+    })
+  }
+
   if (scheme.status === '需调整') {
     if (scheme.adjustmentReasons.length === 0) {
       results.push({
         id: `adjustment-reason-missing-${scheme.id}`,
-        type: 'info',
-        message: '状态为「需调整」但未登记待处理原因，建议补充说明'
+        type: 'error',
+        message: '状态为「需调整」但未登记待处理原因，必须补充说明'
       })
     }
     if (scheme.adjustmentProgress.length === 0) {
       results.push({
         id: `adjustment-progress-missing-${scheme.id}`,
-        type: 'info',
+        type: 'warning',
         message: '状态为「需调整」但未记录处理进展，请及时更新'
       })
     }
@@ -76,17 +114,47 @@ export function checkSingleScheme(scheme: PatternScheme): CheckResult[] {
   if (scheme.status === '已定稿' && !scheme.finalizedSummary) {
     results.push({
       id: `summary-missing-${scheme.id}`,
-      type: 'warning',
-      message: '已定稿方案未生成定稿摘要，请点击生成摘要'
+      type: 'error',
+      message: '已定稿方案未生成定稿摘要，定稿摘要可信度不足，请点击生成摘要'
     })
   }
 
-  if (scheme.status === '已定稿' && scheme.coatingCount === null) {
+  if (scheme.status === '已定稿' && (scheme.coatingCount === null || scheme.coatingCount <= 0)) {
     results.push({
       id: `finalized-invalid-${scheme.id}`,
       type: 'error',
-      message: '已定稿方案必须填写罩面次数'
+      message: '已定稿方案必须填写有效的罩面次数（≥1）'
     })
+  }
+
+  if (scheme.importIssues && scheme.importIssues.length > 0) {
+    const errorIssues = scheme.importIssues.filter(i => i.severity === 'error')
+    const warningIssues = scheme.importIssues.filter(i => i.severity === 'warning')
+
+    if (errorIssues.length > 0) {
+      errorIssues.slice(0, 3).forEach((issue, idx) => {
+        results.push({
+          id: `import-error-${scheme.id}-${idx}`,
+          type: 'error',
+          message: `[导入问题] ${issue.message}`
+        })
+      })
+      if (errorIssues.length > 3) {
+        results.push({
+          id: `import-error-more-${scheme.id}`,
+          type: 'info',
+          message: `另有 ${errorIssues.length - 3} 条导入错误，请查看导入报告`
+        })
+      }
+    }
+
+    if (warningIssues.length > 0) {
+      results.push({
+        id: `import-warning-summary-${scheme.id}`,
+        type: 'warning',
+        message: `存在 ${warningIssues.length} 条导入警告，部分字段已被自动修正`
+      })
+    }
   }
 
   return results
