@@ -128,6 +128,8 @@ export interface PatternScheme {
   adjustmentReasons: AdjustmentReason[]
   adjustmentProgress: AdjustmentProgress[]
   finalizedSummary: FinalizedSummary | null
+  importIssues?: ImportIssue[]
+  schemaVersion?: SchemaVersion
 }
 
 export interface FilterOptions {
@@ -199,6 +201,9 @@ export interface ExecutionOrder {
   adjustmentProgress: AdjustmentProgress[]
   currentExecutor: string | null
   totalActualHours: number
+  archived?: boolean
+  archivedAt?: number | null
+  round?: number
 }
 
 export interface ExecutionFilterOptions {
@@ -206,4 +211,85 @@ export interface ExecutionFilterOptions {
   riskLevel: RiskLevel | ''
   status: ExecutionStatus | ''
   executor: string
+  showArchived?: boolean
+}
+
+export type ImportIssueSeverity = 'error' | 'warning' | 'info'
+
+export interface ImportIssue {
+  id: string
+  severity: ImportIssueSeverity
+  schemeIndex: number
+  schemeName: string
+  field: string
+  message: string
+  originalValue?: string
+  correctedValue?: string
+  action: 'rejected' | 'corrected' | 'flagged' | 'discarded'
+}
+
+export interface ImportValidationResult {
+  schemes: PatternScheme[]
+  issues: ImportIssue[]
+  totalCount: number
+  successCount: number
+  rejectedCount: number
+  errorCount: number
+  warningCount: number
+  infoCount: number
+  schemaVersion: string
+}
+
+export type SchemaVersion = 'v1' | 'legacy' | 'unknown'
+
+export interface SchemeArchiveV1 {
+  schemeId: string
+  name: string
+  boxType: string
+  mainColor: ColorInfo
+  secondaryColor: ColorInfo
+  lineMethod: LineMethod
+  coatingCount: number | null
+  durationHours: number
+  targetAudience: string
+  operationReminder: string
+  status: SchemeStatus
+  colorDescription: string
+  stepNotes: StepNote[]
+  riskLevel: RiskLevel
+  createdAt: number
+  updatedAt: number
+  reviewRecords: ReviewRecord[]
+  fieldChanges: FieldChange[]
+  adjustmentReasons: AdjustmentReason[]
+  adjustmentProgress: AdjustmentProgress[]
+  finalizedSummary: FinalizedSummary | null
+}
+
+export interface ExecutionOrderSnapshotV1 {
+  orderId: string
+  schemeId: string
+  schemeName: string
+  status: ExecutionStatus
+  boxType: string
+  mainColor: ColorInfo
+  secondaryColor: ColorInfo
+  lineMethod: LineMethod
+  coatingCount: number | null
+  durationHours: number
+  targetAudience: string
+  operationReminder: string
+  stepNotes: StepNote[]
+  riskLevel: RiskLevel
+  colorDescription: string
+  createdAt: number
+  updatedAt: number
+  startedAt: number | null
+  completedAt: number | null
+  testRecords: TestRecord[]
+  missingInfo: string[]
+  adjustmentReasons: AdjustmentReason[]
+  adjustmentProgress: AdjustmentProgress[]
+  currentExecutor: string | null
+  totalActualHours: number
 }
