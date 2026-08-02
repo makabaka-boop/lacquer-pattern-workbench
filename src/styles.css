@@ -703,6 +703,22 @@ body {
   color: var(--text-light);
 }
 
+.import-issue-list {
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.import-issue-item {
+  background: var(--bg);
+  border-radius: 4px;
+  padding: 8px 12px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
 .batch-actions {
   display: flex;
   gap: 6px;

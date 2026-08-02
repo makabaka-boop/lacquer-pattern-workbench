@@ -207,3 +207,30 @@ export interface ExecutionFilterOptions {
   status: ExecutionStatus | ''
   executor: string
 }
+
+// 《漆艺方案归档/API v1》：持久化对象统一命名
+// 方案主键为 schemeId，禁止与运行时展示用 id 混用
+export interface SchemeArchiveV1 extends Omit<PatternScheme, 'id'> {
+  archiveType: 'SchemeArchiveV1'
+  schemeId: string
+}
+
+export interface ExecutionOrderSnapshotV1 extends Omit<ExecutionOrder, 'id'> {
+  archiveType: 'ExecutionOrderSnapshotV1'
+  orderId: string
+}
+
+export type ImportIssueSeverity = 'error' | 'fixed' | 'warning'
+
+export interface ImportIssue {
+  severity: ImportIssueSeverity
+  message: string
+}
+
+export interface ImportReport {
+  schemes: PatternScheme[]
+  issues: ImportIssue[]
+  importedCount: number
+  droppedCount: number
+  legacyCount: number
+}
