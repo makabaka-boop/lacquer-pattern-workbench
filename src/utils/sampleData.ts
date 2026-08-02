@@ -484,6 +484,7 @@ export function createSampleExecutionOrders(schemes: PatternScheme[]): Execution
       updatedAt: now - 86400000 * (index === 0 ? 1 : 0.5),
       startedAt,
       completedAt,
+      supersededAt: null,
       testRecords,
       missingInfo,
       adjustmentReasons,
