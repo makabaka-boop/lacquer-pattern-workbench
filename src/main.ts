@@ -20,7 +20,8 @@ import type {
   ExecutionStatus,
   TestResult,
   ExecutionFilterOptions,
-  TestRecord
+  TestRecord,
+  ImportReport
 } from './types'
 import {
   CHANGE_FIELD_LABELS
@@ -74,6 +75,7 @@ class App {
   }
   private showChecks = true
   private showFinalizedModal = false
+  private importReport: ImportReport | null = null
   private batchMode = false
 
   private currentView: AppView = 'workbench'
@@ -156,6 +158,13 @@ class App {
     return this.executionOrders.find(e => e.id === this.selectedExecutionId)
   }
 
+  // 取方案的当前（最新）试制任务
+  private getLatestOrderForScheme(schemeId: string): ExecutionOrder | undefined {
+    return this.executionOrders
+      .filter(e => e.schemeId === schemeId)
+      .sort((a, b) => b.createdAt - a.createdAt)[0]
+  }
+
   private detectMissingInfo(scheme: PatternScheme): string[] {
     const missing: string[] = []
     if (scheme.coatingCount === null) missing.push('罩面次数未填写')
@@ -164,6 +173,58 @@ class App {
     if (!scheme.colorDescription.trim()) missing.push('配色说明未填写')
     if (scheme.stepNotes.some(s => !s.title.trim() || !s.note.trim())) missing.push('存在步骤信息不完整')
     return missing
+  }
+
+  // 将方案最新快照同步到其关联的试制任务，使 missingInfo 与任务快照始终反映方案当前状态
+  // 已完成任务保留交付时快照，不再回写
+  private syncExecutionOrderSnapshot(scheme: PatternScheme): void {
+    const index = this.executionOrders.findIndex(e => e.schemeId === scheme.id)
+    if (index === -1) return
+    const order = this.executionOrders[index]
+    if (order.status === '已完成') return
+
+    this.executionOrders[index] = {
+      ...order,
+      schemeName: scheme.name,
+      boxType: scheme.boxType,
+      mainColor: scheme.mainColor,
+      secondaryColor: scheme.secondaryColor,
+      lineMethod: scheme.lineMethod,
+      coatingCount: scheme.coatingCount,
+      durationHours: scheme.durationHours,
+      targetAudience: scheme.targetAudience,
+      operationReminder: scheme.operationReminder,
+      stepNotes: scheme.stepNotes.map(s => ({ ...s })),
+      riskLevel: scheme.riskLevel,
+      colorDescription: scheme.colorDescription,
+      missingInfo: this.detectMissingInfo(scheme),
+      updatedAt: Date.now()
+    }
+    this.saveExecution()
+  }
+
+  // 将调整原因镜像到方案的当前试制任务（已完成任务不回写），保证方案端与执行端口径一致
+  private mirrorReasonToCurrentOrder(schemeId: string, reason: AdjustmentReason): void {
+    const orderIndex = this.executionOrders.findIndex(e => e.schemeId === schemeId && e.status !== '已完成')
+    if (orderIndex === -1) return
+    this.executionOrders[orderIndex] = {
+      ...this.executionOrders[orderIndex],
+      adjustmentReasons: [...this.executionOrders[orderIndex].adjustmentReasons, reason],
+      updatedAt: Date.now()
+    }
+    this.saveExecution()
+  }
+
+  // 将处理进展镜像到方案的当前试制任务（已完成任务不回写）
+  private mirrorProgressToCurrentOrder(schemeId: string, progress: AdjustmentProgress): void {
+    const orderIndex = this.executionOrders.findIndex(e => e.schemeId === schemeId && e.status !== '已完成')
+    if (orderIndex === -1) return
+    this.executionOrders[orderIndex] = {
+      ...this.executionOrders[orderIndex],
+      adjustmentProgress: [...this.executionOrders[orderIndex].adjustmentProgress, progress],
+      updatedAt: Date.now()
+    }
+    this.saveExecution()
   }
 
   private createExecutionOrderFromScheme(schemeId: string): ExecutionOrder | null {
@@ -175,10 +236,37 @@ class App {
       return null
     }
 
-    const existing = this.executionOrders.find(e => e.schemeId === schemeId && (e.status === '待执行' || e.status === '执行中' || e.status === '需返工'))
-    if (existing) {
-      alert('该方案已有未完成的试制任务，请先完成或关闭现有任务')
+    // 执行中的任务不允许被替换，需先记录试配结果
+    const executing = this.executionOrders.find(e => e.schemeId === schemeId && e.status === '执行中')
+    if (executing) {
+      alert('该方案存在「执行中」的试制任务，请先记录试配结果')
       return null
+    }
+
+    // 名称相近（含副本）的方案存在未完成任务时提示，避免执行人员误取旧步骤或旧颜色
+    const baseName = scheme.name.replace(/ 副本$/, '')
+    const similar = this.executionOrders.find(e =>
+      e.schemeId !== scheme.id &&
+      e.status !== '已完成' &&
+      e.schemeName.replace(/ 副本$/, '') === baseName
+    )
+    if (similar) {
+      const proceed = confirm(
+        `另一方案「${similar.schemeName}」存在「${similar.status}」状态的试制任务，与本方案名称相近。\n` +
+        `继续生成可能产生相似任务，是否继续？`
+      )
+      if (!proceed) return null
+    }
+
+    // 同一方案只保留一个当前任务：重新生成时取代旧任务，
+    // 合并其试配记录与累计实际工时，避免新旧快照并存导致同一方案出现多个执行状态
+    const superseded = this.executionOrders.filter(e => e.schemeId === schemeId)
+    const carriedRecords = superseded
+      .flatMap(o => o.testRecords)
+      .sort((a, b) => a.timestamp - b.timestamp)
+    const carriedHours = superseded.reduce((sum, o) => sum + o.totalActualHours, 0)
+    if (superseded.length > 0) {
+      this.executionOrders = this.executionOrders.filter(e => e.schemeId !== schemeId)
     }
 
     const missingInfo = this.detectMissingInfo(scheme)
@@ -203,12 +291,12 @@ class App {
       updatedAt: Date.now(),
       startedAt: null,
       completedAt: null,
-      testRecords: [],
+      testRecords: carriedRecords,
       missingInfo,
       adjustmentReasons: [...scheme.adjustmentReasons],
       adjustmentProgress: [...scheme.adjustmentProgress],
       currentExecutor: null,
-      totalActualHours: 0
+      totalActualHours: carriedHours
     }
 
     this.executionOrders.unshift(order)
@@ -274,25 +362,25 @@ class App {
       statusAfter: newStatus
     }
 
+    // 「需调整」时生成共享调整原因，方案与任务两侧使用同一记录，保证可追溯
+    let sharedReason: AdjustmentReason | null = null
+    if (result === '需调整') {
+      sharedReason = {
+        id: generateId(),
+        createdAt: Date.now(),
+        content: suggestions.trim() || issues.trim() || '试配结果为需调整，请根据建议进行改进'
+      }
+    }
+
     const updatedOrder: ExecutionOrder = {
       ...order,
       status: newStatus,
       completedAt: newStatus === '已完成' ? Date.now() : order.completedAt,
       currentExecutor: newStatus === '已完成' ? null : order.currentExecutor,
       testRecords: [...order.testRecords, record],
+      adjustmentReasons: sharedReason ? [...order.adjustmentReasons, sharedReason] : order.adjustmentReasons,
       totalActualHours: order.totalActualHours + (actualHours || 0),
       updatedAt: Date.now()
-    }
-
-    if (result === '需调整') {
-      if (suggestions.trim()) {
-        const newReason: AdjustmentReason = {
-          id: generateId(),
-          createdAt: Date.now(),
-          content: suggestions.trim()
-        }
-        updatedOrder.adjustmentReasons = [...updatedOrder.adjustmentReasons, newReason]
-      }
     }
 
     this.executionOrders[index] = updatedOrder
@@ -323,24 +411,29 @@ class App {
           this.save()
         }
       }
-    } else if (result === '需调整') {
+    } else if (result === '需调整' && sharedReason) {
       const schemeIndex = this.schemes.findIndex(s => s.id === order.schemeId)
       if (schemeIndex !== -1) {
         const scheme = this.schemes[schemeIndex]
-        if (scheme.status !== '需调整') {
-          const newReason: AdjustmentReason = {
-            id: generateId(),
-            createdAt: Date.now(),
-            content: suggestions.trim() || '试配结果为需调整，请根据建议进行改进'
-          }
-          this.schemes[schemeIndex] = {
-            ...scheme,
-            status: '需调整',
-            adjustmentReasons: [...scheme.adjustmentReasons, newReason],
-            updatedAt: Date.now()
-          }
-          this.save()
+        // 状态发生变化时同步登记变更轨迹，保证方案侧可追溯到本次试配结论
+        const statusChange: FieldChange | null = scheme.status !== '需调整' ? {
+          id: generateId(),
+          timestamp: Date.now(),
+          field: 'status',
+          fieldLabel: CHANGE_FIELD_LABELS.status,
+          beforeValue: scheme.status,
+          afterValue: '需调整',
+          operator: executor.trim() || '试配执行',
+          reason: sharedReason.content
+        } : null
+        this.schemes[schemeIndex] = {
+          ...scheme,
+          status: '需调整',
+          adjustmentReasons: [...scheme.adjustmentReasons, sharedReason],
+          fieldChanges: statusChange ? [...scheme.fieldChanges, statusChange] : scheme.fieldChanges,
+          updatedAt: Date.now()
         }
+        this.save()
       }
     }
 
@@ -391,9 +484,13 @@ class App {
       if (this.executionFilters.boxType && order.boxType !== this.executionFilters.boxType) return false
       if (this.executionFilters.riskLevel && order.riskLevel !== this.executionFilters.riskLevel) return false
       if (this.executionFilters.status && order.status !== this.executionFilters.status) return false
-      if (this.executionFilters.executor && !order.currentExecutor?.includes(this.executionFilters.executor)) {
-        const hasExecutorInRecords = order.testRecords.some(r => r.executor.includes(this.executionFilters.executor!))
-        if (!hasExecutorInRecords) return false
+      // 执行人匹配：当前执行人 + 历史试配记录执行人 + 返工处理进展处理人，空值统一归一化
+      const executorKeyword = this.executionFilters.executor
+      if (executorKeyword) {
+        const matchCurrent = (order.currentExecutor || '').includes(executorKeyword)
+        const matchRecords = order.testRecords.some(r => (r.executor || '').includes(executorKeyword))
+        const matchProgress = order.adjustmentProgress.some(p => (p.operator || '').includes(executorKeyword))
+        if (!matchCurrent && !matchRecords && !matchProgress) return false
       }
       return true
     })
@@ -461,7 +558,8 @@ class App {
         return `${value}风险`
       case 'stepNotes':
         if (Array.isArray(value) && value.length > 0) {
-          return `共 ${value.length} 步`
+          const detail = value.map((s: StepNote) => `${s.step}.${s.title || '（未命名）'}`).join(' → ')
+          return `共 ${value.length} 步：${detail}`
         }
         return '（无步骤）'
       default:
@@ -483,6 +581,26 @@ class App {
       operator,
       reason
     }
+  }
+
+  // 汇总定稿审计信息：是否强制定稿及未满足项、关联试制任务完成状态，
+  // 使状态变更轨迹、评审记录与自动摘要形成同一条审计线
+  private composeFinalizeAudit(scheme: PatternScheme): string {
+    const readiness = getSchemeReadiness(scheme)
+    const order = this.executionOrders.find(e => e.schemeId === scheme.id)
+    const execStatus = order
+      ? `试制任务：${order.status}（累计实际 ${order.totalActualHours} 小时）`
+      : '试制任务：未生成'
+    if (readiness.isReadyForFinal) {
+      return `满足定稿条件；${execStatus}`
+    }
+    const issues: string[] = []
+    if (readiness.blockingReasons.length > 0) issues.push(...readiness.blockingReasons)
+    if (readiness.hasMissingInfo) issues.push('存在缺失的必填信息')
+    if (readiness.hasDurationOverflow) issues.push(`预计时长 ${scheme.durationHours}h 超出建议上限`)
+    if (readiness.hasColorConflict) issues.push('主辅色对比度较低')
+    if (scheme.status === '需调整') issues.push('方案尚处于需调整状态')
+    return `强制定稿，未满足项：${issues.join('；')}；${execStatus}`
   }
 
   private autoGenerateSummary(scheme: PatternScheme): FinalizedSummary {
@@ -566,6 +684,8 @@ class App {
           updatedAt: Date.now()
         }
         this.save()
+        // 状态按钮产生的调整原因同样镜像到当前试制任务
+        this.mirrorReasonToCurrentOrder(id, newReason)
         this.render()
       }
       return true
@@ -588,18 +708,19 @@ class App {
       }
 
       const summary = this.autoGenerateSummary(scheme)
+      const finalizeAudit = this.composeFinalizeAudit(scheme)
       const reviewRecord: ReviewRecord = {
         id: generateId(),
         timestamp: Date.now(),
         conclusion: '通过',
         reviewer: '系统自动',
-        comment: '方案已通过评审，自动标记为已定稿状态。',
+        comment: `方案已通过评审，自动标记为已定稿状态。${finalizeAudit}`,
         statusBefore: scheme.status,
         statusAfter: '已定稿'
       }
 
       const fieldChanges = [...scheme.fieldChanges]
-      fieldChanges.push(this.generateFieldChange(id, 'status', scheme.status, newStatus, '系统'))
+      fieldChanges.push(this.generateFieldChange(id, 'status', scheme.status, newStatus, '系统', `手动定稿；${finalizeAudit}`))
 
       const index = this.schemes.findIndex(s => s.id === id)
       if (index !== -1) {
@@ -624,6 +745,10 @@ class App {
   private updateScheme(id: string, updates: Partial<PatternScheme>): void {
     const index = this.schemes.findIndex(s => s.id === id)
     if (index !== -1) {
+      // 步骤统一在此不可变重编号，保证 step 编号与数组顺序一致，且 before 快照不被污染
+      if (updates.stepNotes) {
+        updates = { ...updates, stepNotes: updates.stepNotes.map((s, i) => ({ ...s, step: i + 1 })) }
+      }
       const original = { ...this.schemes[index] }
       const newFieldChanges: FieldChange[] = []
 
@@ -660,8 +785,100 @@ class App {
         updatedAt: Date.now()
       }
       this.save()
+      // 方案字段变更后同步当前试制任务快照（含 missingInfo 重算）
+      this.syncExecutionOrderSnapshot(this.schemes[index])
       this.render()
     }
+  }
+
+  // 统一处理评审结论（纹样试配库与工艺复核台共用）：
+  // 「需调整」总是登记调整原因并同步到当前试制任务，状态变化时记录变更轨迹
+  private applyReviewConclusion(schemeId: string, conclusion: ReviewConclusion, reviewer: string, comment: string): void {
+    const index = this.schemes.findIndex(s => s.id === schemeId)
+    if (index === -1) return
+    const scheme = this.schemes[index]
+
+    let newStatus: SchemeStatus = scheme.status
+    if (conclusion === '通过') {
+      newStatus = '已定稿'
+    } else if (conclusion === '需调整') {
+      newStatus = '需调整'
+    }
+
+    let reason: AdjustmentReason | null = null
+    if (conclusion === '需调整') {
+      const input = prompt('请输入调整原因：', '')
+      if (input === null) return
+      if (!input.trim()) {
+        alert('请输入调整原因')
+        return
+      }
+      reason = { id: generateId(), createdAt: Date.now(), content: input.trim() }
+    }
+
+    const statusChanged = newStatus !== scheme.status
+    const willFinalize = statusChanged && newStatus === '已定稿'
+    const finalizeAudit = willFinalize ? this.composeFinalizeAudit(scheme) : ''
+    const reviewRecord: ReviewRecord = {
+      id: generateId(),
+      timestamp: Date.now(),
+      conclusion,
+      reviewer,
+      comment: (comment || '') + (willFinalize ? `（${finalizeAudit}）` : ''),
+      statusBefore: scheme.status,
+      statusAfter: newStatus
+    }
+    const fieldChange = statusChanged
+      ? this.generateFieldChange(
+          scheme.id,
+          'status',
+          scheme.status,
+          newStatus,
+          reviewer,
+          willFinalize ? `评审定稿；${finalizeAudit}` : (reason?.content || undefined)
+        )
+      : null
+
+    this.schemes[index] = {
+      ...scheme,
+      status: newStatus,
+      reviewRecords: [...scheme.reviewRecords, reviewRecord],
+      fieldChanges: fieldChange ? [...scheme.fieldChanges, fieldChange] : scheme.fieldChanges,
+      adjustmentReasons: reason ? [...scheme.adjustmentReasons, reason] : scheme.adjustmentReasons,
+      finalizedSummary: statusChanged && newStatus === '已定稿' ? this.autoGenerateSummary(scheme) : scheme.finalizedSummary,
+      updatedAt: Date.now()
+    }
+    this.save()
+
+    // 评审产生的调整原因同步到当前试制任务，保证复核台与执行端口径一致
+    if (reason) {
+      this.mirrorReasonToCurrentOrder(scheme.id, reason)
+    }
+
+    this.render()
+  }
+
+  // 方案侧登记处理进展（纹样试配库与工艺复核台共用），同步镜像到当前试制任务
+  private addSchemeProgress(schemeId: string, content: string, operator: string): void {
+    const index = this.schemes.findIndex(s => s.id === schemeId)
+    if (index === -1) return
+
+    const progress: AdjustmentProgress = {
+      id: generateId(),
+      timestamp: Date.now(),
+      content,
+      operator
+    }
+
+    this.schemes[index] = {
+      ...this.schemes[index],
+      adjustmentProgress: [...this.schemes[index].adjustmentProgress, progress],
+      updatedAt: Date.now()
+    }
+    this.save()
+    this.mirrorProgressToCurrentOrder(schemeId, progress)
+
+    this.render()
   }
 
   private addScheme(scheme: PatternScheme): void {
@@ -675,6 +892,15 @@ class App {
   private duplicateScheme(id: string): void {
     const original = this.schemes.find(s => s.id === id)
     if (original) {
+      // 原方案存在未完成试制任务时给出守卫提示，避免副本与原方案产生相似任务造成执行混淆
+      const activeOrder = this.executionOrders.find(e => e.schemeId === id && e.status !== '已完成')
+      if (activeOrder) {
+        const proceed = confirm(
+          `原方案「${original.name}」存在「${activeOrder.status}」状态的试制任务。\n` +
+          `复制后的方案与原方案工艺参数相同，可能产生相似任务，执行人员可能误取旧步骤或旧颜色。\n\n是否继续复制？`
+        )
+        if (!proceed) return
+      }
       const newScheme: PatternScheme = {
         ...original,
         id: generateId(),
@@ -798,7 +1024,15 @@ class App {
     this.schemes = this.schemes.map(s => {
       if (toUpdateSet.has(s.id)) {
         const statusBefore = s.status
-        const newFieldChange = this.generateFieldChange(s.id, 'status', statusBefore, status, '批量操作', adjustmentReason || undefined)
+        const willFinalize = status === '已定稿' && statusBefore !== '已定稿'
+        // 定稿时把摘要依据、强制定稿风险、关联任务完成状态写进变更轨迹，形成完整审计线
+        const finalizeAudit = willFinalize ? this.composeFinalizeAudit(s) : ''
+        const changeReason = status === '需调整'
+          ? adjustmentReason || undefined
+          : willFinalize
+            ? `批量定稿；${finalizeAudit}`
+            : undefined
+        const newFieldChange = this.generateFieldChange(s.id, 'status', statusBefore, status, '批量操作', changeReason)
 
         let updates: Partial<PatternScheme> = {
           status,
@@ -813,16 +1047,18 @@ class App {
             content: adjustmentReason
           }
           updates.adjustmentReasons = [...s.adjustmentReasons, newReason]
+          // 批量标记的调整原因镜像到当前试制任务
+          this.mirrorReasonToCurrentOrder(s.id, newReason)
         }
 
-        if (status === '已定稿' && statusBefore !== '已定稿') {
+        if (willFinalize) {
           const summary = this.autoGenerateSummary(s)
           const reviewRecord: ReviewRecord = {
             id: generateId(),
             timestamp: Date.now(),
             conclusion: '通过',
             reviewer: '批量操作',
-            comment: '批量标记为已定稿状态，自动生成定稿摘要。',
+            comment: `批量标记为已定稿状态，自动生成定稿摘要。${finalizeAudit}`,
             statusBefore,
             statusAfter: '已定稿'
           }
@@ -1263,6 +1499,86 @@ class App {
       </div>
 
       ${this.showFinalizedModal ? this.renderFinalizedModal() : ''}
+      ${this.importReport ? this.renderImportReportModal() : ''}
+    `
+  }
+
+  private applyImport(mode: 'merge' | 'replace'): void {
+    if (!this.importReport) return
+    const imported = this.importReport.schemes
+    if (imported.length === 0) {
+      this.importReport = null
+      this.render()
+      return
+    }
+    this.schemes = mode === 'merge' ? [...this.schemes, ...imported] : imported
+    this.importReport = null
+    this.save()
+    if (!this.schemes.some(s => s.id === this.selectedId)) {
+      this.selectedId = this.schemes[0]?.id ?? null
+      this.workbenchSelectedId = this.schemes[0]?.id ?? null
+    }
+    this.render()
+  }
+
+  private renderImportReportModal(): string {
+    const report = this.importReport!
+    const errors = report.issues.filter(i => i.severity === 'error')
+    const fixed = report.issues.filter(i => i.severity === 'fixed')
+    const warnings = report.issues.filter(i => i.severity === 'warning')
+
+    const renderGroup = (title: string, list: ImportReport['issues'], color: string): string => {
+      if (list.length === 0) return ''
+      return `
+        <div class="finalized-section">
+          <div class="finalized-section-title" style="color:${color}">${title}（${list.length} 条）</div>
+          <div class="import-issue-list">
+            ${list.map(i => `
+              <div class="import-issue-item" style="border-left: 3px solid ${color}">${this.escapeHtml(i.message)}</div>
+            `).join('')}
+          </div>
+        </div>
+      `
+    }
+
+    return `
+      <div class="finalized-overlay" id="import-report-overlay">
+        <div class="finalized-modal">
+          <div class="finalized-header">
+            <div class="finalized-title">导入校验报告（漆艺方案归档/API v1）</div>
+            <button class="btn btn-sm" id="btn-import-cancel">取消导入</button>
+          </div>
+          <div class="finalized-body">
+            <div class="finalized-section">
+              <div class="finalized-section-title">📊 校验概览</div>
+              <div style="display:flex; gap:24px; font-size:13px; flex-wrap:wrap">
+                <div><span style="color:var(--text-light)">可导入方案：</span><strong>${report.importedCount} 个</strong></div>
+                <div><span style="color:var(--text-light)">已丢弃条目：</span><strong style="color:${report.droppedCount > 0 ? '#C82506' : 'inherit'}">${report.droppedCount} 个</strong></div>
+                <div><span style="color:var(--text-light)">旧版本字段迁移：</span><strong style="color:${report.legacyCount > 0 ? '#E08B00' : 'inherit'}">${report.legacyCount} 个</strong></div>
+                <div><span style="color:var(--text-light)">问题总数：</span><strong>${report.issues.length} 条</strong></div>
+              </div>
+            </div>
+
+            ${report.issues.length === 0 ? `
+              <div class="finalized-section">
+                <div style="color:var(--text-light); font-size:13px">✅ 全部条目均符合 SchemeArchiveV1 规范，无需修正。</div>
+              </div>
+            ` : `
+              ${renderGroup('❌ 错误（条目已丢弃）', errors, '#C82506')}
+              ${renderGroup('🔧 已自动修正', fixed, '#E08B00')}
+              ${renderGroup('⚠️ 提醒（需人工关注）', warnings, '#7B5EA7')}
+            `}
+          </div>
+          <div class="finalized-header" style="border-top:1px solid var(--border); border-bottom:none; justify-content:flex-end; gap:8px">
+            ${report.importedCount > 0 ? `
+              <button class="btn btn-sm" id="btn-import-replace">替换现有数据（${report.importedCount} 个）</button>
+              <button class="btn btn-sm btn-primary" id="btn-import-merge">合并到当前数据（+${report.importedCount} 个）</button>
+            ` : `
+              <span style="font-size:13px; color:var(--text-light)">没有可导入的方案</span>
+            `}
+          </div>
+        </div>
+      </div>
     `
   }
 
@@ -1825,11 +2141,11 @@ class App {
         <div class="wb-summary-overview">
           <div class="wb-overview-card">
             <div class="wb-overview-value">${summary.totalSchemes}</div>
-            <div class="wb-overview-label">可执行定稿方案</div>
+            <div class="wb-overview-label">可备料定稿方案</div>
           </div>
           <div class="wb-overview-card accent">
             <div class="wb-overview-value">${summary.totalHours}</div>
-            <div class="wb-overview-label">总预计工时（小时）</div>
+            <div class="wb-overview-label">备料总工时（按试制实际修正）</div>
           </div>
           <div class="wb-overview-card">
             <div class="wb-overview-value">${summary.boxTypeSummary.length}</div>
@@ -1839,6 +2155,9 @@ class App {
             <div class="wb-overview-value">${summary.mainColors.length}</div>
             <div class="wb-overview-label">主色种类</div>
           </div>
+        </div>
+        <div style="font-size:12px; color:var(--text-light); margin:-4px 0 12px">
+          口径：仅统计已定稿且当前试制任务已完成、并满足定稿条件的方案；工时取预计（共 ${summary.totalEstimatedHours} 小时）与累计实际工时的较大者。
         </div>
 
         <div class="wb-summary-grid">
@@ -1910,7 +2229,7 @@ class App {
         </div>
 
         <div class="detail-section">
-          <div class="detail-section-title">📋 已定稿方案明细（共 ${summary.allFinalizedSchemes.length} 个，可执行 ${summary.executableSchemes.length} 个）</div>
+          <div class="detail-section-title">📋 可备料方案明细（共 ${summary.executableSchemes.length} 个，均已定稿且试制验证完成）</div>
           <table class="finalized-table">
             <thead>
               <tr>
@@ -1921,33 +2240,17 @@ class App {
                 <th>辅色</th>
                 <th>描线</th>
                 <th>罩面</th>
-                <th>时长</th>
+                <th>时长（预计/实际）</th>
                 <th>适合人群</th>
-                <th>执行状态</th>
+                <th>试制验证</th>
               </tr>
             </thead>
             <tbody>
-              ${summary.allFinalizedSchemes.length > 0 ? summary.allFinalizedSchemes.map((s, i) => {
-                const readiness = getSchemeReadiness(s)
-                const isExecutable = readiness.isReadyForFinal
-                const excluded = summary.excludedSchemes.find(e => e.name === s.name)
-                const warningTitle = excluded ? excluded.reasons.join('; ') : ''
-                const execOrder = this.executionOrders.find(e => e.schemeId === s.id)
-                let statusHtml = ''
-                if (execOrder) {
-                  const statusColor = EXECUTION_STATUS_COLOR_MAP[execOrder.status]
-                  statusHtml = `<span class="mini-tag" style="background:${statusColor}15; color:${statusColor}">📋 ${execOrder.status}</span>`
-                  if (isExecutable && execOrder.status === '已完成') {
-                    statusHtml = `<span class="mini-tag success">✅ 可执行</span>`
-                  }
-                } else {
-                  statusHtml = '<span class="mini-tag info">未生成试制任务</span>'
-                }
-                if (!isExecutable && statusHtml.includes('可执行')) {
-                  statusHtml = '<span class="mini-tag warning" title="' + warningTitle + '">⚠ 有警告</span>'
-                }
+              ${summary.executableSchemes.length > 0 ? summary.executableSchemes.map((s, i) => {
+                const execOrder = this.getLatestOrderForScheme(s.id)
+                const actualHours = execOrder?.totalActualHours ?? 0
                 return `
-                <tr style="${!isExecutable ? 'background: #FFFAF0; opacity: 0.9' : ''}">
+                <tr>
                   <td>${i + 1}</td>
                   <td><strong>${this.escapeHtml(s.name)}</strong></td>
                   <td>${s.boxType}</td>
@@ -1955,14 +2258,14 @@ class App {
                   <td>${s.secondaryColor.name}</td>
                   <td>${s.lineMethod}</td>
                   <td>${s.coatingCount ?? '-'}次</td>
-                  <td>${s.durationHours}h</td>
+                  <td>${s.durationHours}h${actualHours > 0 ? ` / <span style="color:${actualHours > s.durationHours ? '#C82506' : '#00A86B'}">${actualHours}h</span>` : ' / -'}</td>
                   <td>${this.escapeHtml(s.targetAudience) || '-'}</td>
-                  <td>${statusHtml}</td>
+                  <td><span class="mini-tag success">✅ 试制已完成</span></td>
                 </tr>
               `
               }).join('') : `
                 <tr>
-                  <td colspan="10" style="text-align:center; color:var(--text-muted); padding:20px">暂无已定稿方案</td>
+                  <td colspan="10" style="text-align:center; color:var(--text-muted); padding:20px">暂无可备料方案（需已定稿且当前试制任务已完成）</td>
                 </tr>
               `}
             </tbody>
@@ -1971,7 +2274,8 @@ class App {
 
         ${summary.excludedSchemes.length > 0 ? `
           <div class="detail-section" style="background: #FFF8F0; border: 1px solid #FFE0B8">
-            <div class="detail-section-title" style="color: #C82506">⚠ 存在执行警告的方案（${summary.excludedSchemes.length} 个）</div>
+            <div class="detail-section-title" style="color: #C82506">⚠ 已定稿但未纳入备料的方案（${summary.excludedSchemes.length} 个）</div>
+            <div style="font-size:12px; color:var(--text-light); margin-bottom:8px">以下方案已定稿，但未通过试制验证或不满足定稿条件，暂不纳入备料统计：</div>
             ${summary.excludedSchemes.map(item => `
               <div style="padding: 8px 0; border-bottom: 1px dashed #FFD6D6; font-size: 13px">
                 <div style="font-weight: 500; margin-bottom: 4px">${this.escapeHtml(item.name)}</div>
@@ -1988,7 +2292,6 @@ class App {
 
   private renderFinalizedModal(): string {
     const summary = generateMaterialSummary(this.schemes, this.executionOrders)
-    const allFinalizedSchemes = summary.allFinalizedSchemes
 
     return `
       <div class="finalized-overlay" id="finalized-overlay">
@@ -2008,19 +2311,23 @@ class App {
 
             <div class="finalized-section">
               <div class="finalized-section-title">📊 概览</div>
-              <div style="display:flex; gap:24px; font-size:13px">
+              <div style="display:flex; gap:24px; font-size:13px; flex-wrap:wrap">
                 <div>
-                  <span style="color:var(--text-light)">已定稿方案：</span>
+                  <span style="color:var(--text-light)">可备料方案：</span>
                   <strong>${summary.totalSchemes} 个</strong>
                 </div>
                 <div>
-                  <span style="color:var(--text-light)">预计总工时：</span>
+                  <span style="color:var(--text-light)">备料总工时（按试制实际修正）：</span>
                   <strong>${summary.totalHours} 小时</strong>
+                  <span style="color:var(--text-light)">（预计 ${summary.totalEstimatedHours} 小时）</span>
                 </div>
                 <div>
                   <span style="color:var(--text-light)">涉及盒型：</span>
                   <strong>${summary.boxTypeSummary.length} 种</strong>
                 </div>
+              </div>
+              <div style="font-size:12px; color:var(--text-light); margin-top:8px">
+                口径：仅统计已定稿且当前试制任务已完成、并满足定稿条件的方案。
               </div>
             </div>
 
@@ -2072,7 +2379,7 @@ class App {
             </div>
 
             <div class="finalized-section">
-              <div class="finalized-section-title">📋 方案明细（共 ${allFinalizedSchemes.length} 个，可执行 ${summary.executableSchemes.length} 个）</div>
+              <div class="finalized-section-title">📋 可备料方案明细（共 ${summary.executableSchemes.length} 个，均已定稿且试制验证完成）</div>
               <table class="finalized-table">
                 <thead>
                   <tr>
@@ -2083,22 +2390,17 @@ class App {
                     <th>辅色</th>
                     <th>描线</th>
                     <th>罩面</th>
-                    <th>时长</th>
+                    <th>时长（预计/实际）</th>
                     <th>适合人群</th>
-                    <th>执行状态</th>
+                    <th>试制验证</th>
                   </tr>
                 </thead>
                 <tbody>
-                  ${allFinalizedSchemes.length > 0 ? allFinalizedSchemes.map((s, i) => {
-                    const readiness = getSchemeReadiness(s)
-                    const isExecutable = readiness.isReadyForFinal
-                    const excluded = summary.excludedSchemes.find(e => e.name === s.name)
-                    const warningTitle = excluded ? excluded.reasons.join('; ') : ''
-                    const statusHtml = isExecutable
-                      ? '<span class="mini-tag success">✅ 可执行</span>'
-                      : '<span class="mini-tag warning" title="' + warningTitle + '">⚠ 有警告</span>'
+                  ${summary.executableSchemes.length > 0 ? summary.executableSchemes.map((s, i) => {
+                    const execOrder = this.getLatestOrderForScheme(s.id)
+                    const actualHours = execOrder?.totalActualHours ?? 0
                     return `
-                    <tr style="${!isExecutable ? 'background: #FFFAF0; opacity: 0.9' : ''}">
+                    <tr>
                       <td>${i + 1}</td>
                       <td><strong>${this.escapeHtml(s.name)}</strong></td>
                       <td>${s.boxType}</td>
@@ -2106,14 +2408,14 @@ class App {
                       <td>${s.secondaryColor.name}</td>
                       <td>${s.lineMethod}</td>
                       <td>${s.coatingCount ?? '-'}次</td>
-                      <td>${s.durationHours}h</td>
+                      <td>${s.durationHours}h${actualHours > 0 ? ` / <span style="color:${actualHours > s.durationHours ? '#C82506' : '#00A86B'}">${actualHours}h</span>` : ' / -'}</td>
                       <td>${this.escapeHtml(s.targetAudience) || '-'}</td>
-                      <td>${statusHtml}</td>
+                      <td><span class="mini-tag success">✅ 试制已完成</span></td>
                     </tr>
                   `
                   }).join('') : `
                     <tr>
-                      <td colspan="10" style="text-align:center; color:var(--text-muted); padding:20px">暂无已定稿方案</td>
+                      <td colspan="10" style="text-align:center; color:var(--text-muted); padding:20px">暂无可备料方案（需已定稿且当前试制任务已完成）</td>
                     </tr>
                   `}
                 </tbody>
@@ -2122,7 +2424,8 @@ class App {
 
             ${summary.excludedSchemes.length > 0 ? `
               <div class="finalized-section" style="background: #FFF8F0; border: 1px solid #FFE0B8">
-                <div class="finalized-section-title" style="color: #C82506">⚠ 存在执行警告的方案（${summary.excludedSchemes.length} 个）</div>
+                <div class="finalized-section-title" style="color: #C82506">⚠ 已定稿但未纳入备料的方案（${summary.excludedSchemes.length} 个）</div>
+                <div style="font-size:12px; color:var(--text-light); margin-bottom:8px">以下方案已定稿，但未通过试制验证或不满足定稿条件，暂不纳入备料统计：</div>
                 ${summary.excludedSchemes.map(item => `
                   <div style="padding: 8px 0; border-bottom: 1px dashed #FFD6D6; font-size: 13px">
                     <div style="font-weight: 500; margin-bottom: 4px">${this.escapeHtml(item.name)}</div>
@@ -2205,8 +2508,16 @@ class App {
             </div>
 
             <div class="filter-row">
+              <label>状态</label>
+              <select id="exec-filter-status">
+                <option value="">全部状态</option>
+                ${EXECUTION_STATUSES.map(st => `<option value="${st}" ${this.executionFilters.status === st ? 'selected' : ''}>${st}</option>`).join('')}
+              </select>
+            </div>
+
+            <div class="filter-row">
               <label>执行人</label>
-              <input type="text" id="exec-filter-executor" placeholder="输入执行人姓名" value="${this.escapeHtml(this.executionFilters.executor)}">
+              <input type="text" id="exec-filter-executor" placeholder="输入执行人姓名（含历史试配/返工处理人）" value="${this.escapeHtml(this.executionFilters.executor)}">
             </div>
           </div>
 
@@ -2638,34 +2949,25 @@ class App {
       const file = target.files?.[0]
       if (file) {
         try {
-          const result = await importFromJson(file)
-          const { schemes: imported, issues } = result
-
-          let message = `成功导入 ${imported.length} 个方案`
-          if (issues.length > 0) {
-            message += `\n\n以下问题已自动修正：\n• ${issues.slice(0, 10).join('\n• ')}`
-            if (issues.length > 10) {
-              message += `\n... 还有 ${issues.length - 10} 条修正记录`
-            }
-          }
-
-          const action = confirm(`${message}\n\n是否合并到当前数据？\n取消则替换现有数据。`)
-          if (action) {
-            this.schemes = [...this.schemes, ...imported]
-          } else {
-            this.schemes = imported
-          }
-          this.save()
-          if (this.schemes.length > 0 && !this.selectedId) {
-            this.selectedId = this.schemes[0].id
-            this.workbenchSelectedId = this.schemes[0].id
-          }
+          this.importReport = await importFromJson(file, new Set(this.schemes.map(s => s.id)))
           this.render()
         } catch (err) {
           alert((err as Error).message)
         } finally {
           target.value = ''
         }
+      }
+    })
+    document.getElementById('btn-import-merge')?.addEventListener('click', () => this.applyImport('merge'))
+    document.getElementById('btn-import-replace')?.addEventListener('click', () => this.applyImport('replace'))
+    document.getElementById('btn-import-cancel')?.addEventListener('click', () => {
+      this.importReport = null
+      this.render()
+    })
+    document.getElementById('import-report-overlay')?.addEventListener('click', (e) => {
+      if ((e.target as HTMLElement).id === 'import-report-overlay') {
+        this.importReport = null
+        this.render()
       }
     })
     document.getElementById('btn-finalized')?.addEventListener('click', () => {
@@ -2847,20 +3149,19 @@ class App {
           const scheme = this.getSelectedScheme()
           if (!scheme) return
 
-          const newSteps = [...scheme.stepNotes]
+          const newSteps = scheme.stepNotes.map(s => ({ ...s }))
           if (action === 'up' && idx > 0) {
             [newSteps[idx - 1], newSteps[idx]] = [newSteps[idx], newSteps[idx - 1]]
-            newSteps.forEach((s, i) => s.step = i + 1)
           } else if (action === 'down' && idx < newSteps.length - 1) {
             [newSteps[idx + 1], newSteps[idx]] = [newSteps[idx], newSteps[idx + 1]]
-            newSteps.forEach((s, i) => s.step = i + 1)
           } else if (action === 'delete') {
             if (newSteps.length <= 1) {
               alert('至少保留一个步骤')
               return
             }
             newSteps.splice(idx, 1)
-            newSteps.forEach((s, i) => s.step = i + 1)
+          } else {
+            return
           }
           this.updateScheme(this.selectedId!, { stepNotes: newSteps })
         })
@@ -2891,102 +3192,7 @@ class App {
             return
           }
 
-          let newStatus: SchemeStatus = scheme.status
-          if (conclusion === '通过') {
-            newStatus = '已定稿'
-          } else if (conclusion === '需调整') {
-            newStatus = '需调整'
-          }
-
-          if (newStatus !== scheme.status && newStatus === '需调整') {
-            const reason = prompt('请输入调整原因：', '')
-            if (reason === null) return
-            if (!reason.trim()) {
-              alert('请输入调整原因')
-              return
-            }
-            const newReason: AdjustmentReason = {
-              id: generateId(),
-              createdAt: Date.now(),
-              content: reason.trim()
-            }
-
-            const statusBefore = scheme.status
-            const reviewRecord: ReviewRecord = {
-              id: generateId(),
-              timestamp: Date.now(),
-              conclusion,
-              reviewer,
-              comment: comment || '',
-              statusBefore,
-              statusAfter: newStatus
-            }
-
-            const fieldChange = this.generateFieldChange(scheme.id, 'status', statusBefore, newStatus, reviewer, reason.trim())
-
-            const index = this.schemes.findIndex(s => s.id === scheme.id)
-            if (index !== -1) {
-              this.schemes[index] = {
-                ...this.schemes[index],
-                status: newStatus,
-                reviewRecords: [...this.schemes[index].reviewRecords, reviewRecord],
-                fieldChanges: [...this.schemes[index].fieldChanges, fieldChange],
-                adjustmentReasons: [...this.schemes[index].adjustmentReasons, newReason],
-                updatedAt: Date.now()
-              }
-              this.save()
-              this.render()
-            }
-          } else if (newStatus !== scheme.status && newStatus === '已定稿') {
-            const statusBefore = scheme.status
-            const summary = this.autoGenerateSummary(scheme)
-            const reviewRecord: ReviewRecord = {
-              id: generateId(),
-              timestamp: Date.now(),
-              conclusion,
-              reviewer,
-              comment: comment || '',
-              statusBefore,
-              statusAfter: newStatus
-            }
-
-            const fieldChange = this.generateFieldChange(scheme.id, 'status', statusBefore, newStatus, reviewer, comment || '评审通过，自动定稿')
-
-            const index = this.schemes.findIndex(s => s.id === scheme.id)
-            if (index !== -1) {
-              this.schemes[index] = {
-                ...this.schemes[index],
-                status: newStatus,
-                reviewRecords: [...this.schemes[index].reviewRecords, reviewRecord],
-                fieldChanges: [...this.schemes[index].fieldChanges, fieldChange],
-                finalizedSummary: summary,
-                updatedAt: Date.now()
-              }
-              this.save()
-              this.render()
-            }
-          } else {
-            const reviewRecord: ReviewRecord = {
-              id: generateId(),
-              timestamp: Date.now(),
-              conclusion,
-              reviewer,
-              comment: comment || '',
-              statusBefore: scheme.status,
-              statusAfter: scheme.status
-            }
-
-            const index = this.schemes.findIndex(s => s.id === scheme.id)
-            if (index !== -1) {
-              this.schemes[index] = {
-                ...this.schemes[index],
-                reviewRecords: [...this.schemes[index].reviewRecords, reviewRecord],
-                updatedAt: Date.now()
-              }
-              this.save()
-              this.render()
-            }
-          }
+          this.applyReviewConclusion(scheme.id, conclusion, reviewer, comment || '')
         })
 
         document.getElementById('btn-add-progress')?.addEventListener('click', () => {
@@ -3002,23 +3208,7 @@ class App {
             return
           }
 
-          const progress: AdjustmentProgress = {
-            id: generateId(),
-            timestamp: Date.now(),
-            content,
-            operator
-          }
-
-          const index = this.schemes.findIndex(s => s.id === scheme.id)
-          if (index !== -1) {
-            this.schemes[index] = {
-              ...this.schemes[index],
-              adjustmentProgress: [...this.schemes[index].adjustmentProgress, progress],
-              updatedAt: Date.now()
-            }
-            this.save()
-            this.render()
-          }
+          this.addSchemeProgress(scheme.id, content, operator)
         })
 
         document.getElementById('btn-gen-summary')?.addEventListener('click', () => {
@@ -3126,102 +3316,7 @@ class App {
             return
           }
 
-          let newStatus: SchemeStatus = scheme.status
-          if (conclusion === '通过') {
-            newStatus = '已定稿'
-          } else if (conclusion === '需调整') {
-            newStatus = '需调整'
-          }
-
-          if (newStatus !== scheme.status && newStatus === '需调整') {
-            const reason = prompt('请输入调整原因：', '')
-            if (reason === null) return
-            if (!reason.trim()) {
-              alert('请输入调整原因')
-              return
-            }
-            const newReason: AdjustmentReason = {
-              id: generateId(),
-              createdAt: Date.now(),
-              content: reason.trim()
-            }
-
-            const statusBefore = scheme.status
-            const reviewRecord: ReviewRecord = {
-              id: generateId(),
-              timestamp: Date.now(),
-              conclusion,
-              reviewer,
-              comment: comment || '',
-              statusBefore,
-              statusAfter: newStatus
-            }
-
-            const fieldChange = this.generateFieldChange(scheme.id, 'status', statusBefore, newStatus, reviewer, reason.trim())
-
-            const index = this.schemes.findIndex(s => s.id === scheme.id)
-            if (index !== -1) {
-              this.schemes[index] = {
-                ...this.schemes[index],
-                status: newStatus,
-                reviewRecords: [...this.schemes[index].reviewRecords, reviewRecord],
-                fieldChanges: [...this.schemes[index].fieldChanges, fieldChange],
-                adjustmentReasons: [...this.schemes[index].adjustmentReasons, newReason],
-                updatedAt: Date.now()
-              }
-              this.save()
-              this.render()
-            }
-          } else if (newStatus !== scheme.status && newStatus === '已定稿') {
-            const statusBefore = scheme.status
-            const summary = this.autoGenerateSummary(scheme)
-            const reviewRecord: ReviewRecord = {
-              id: generateId(),
-              timestamp: Date.now(),
-              conclusion,
-              reviewer,
-              comment: comment || '',
-              statusBefore,
-              statusAfter: newStatus
-            }
-
-            const fieldChange = this.generateFieldChange(scheme.id, 'status', statusBefore, newStatus, reviewer, comment || '评审通过，自动定稿')
-
-            const index = this.schemes.findIndex(s => s.id === scheme.id)
-            if (index !== -1) {
-              this.schemes[index] = {
-                ...this.schemes[index],
-                status: newStatus,
-                reviewRecords: [...this.schemes[index].reviewRecords, reviewRecord],
-                fieldChanges: [...this.schemes[index].fieldChanges, fieldChange],
-                finalizedSummary: summary,
-                updatedAt: Date.now()
-              }
-              this.save()
-              this.render()
-            }
-          } else {
-            const reviewRecord: ReviewRecord = {
-              id: generateId(),
-              timestamp: Date.now(),
-              conclusion,
-              reviewer,
-              comment: comment || '',
-              statusBefore: scheme.status,
-              statusAfter: scheme.status
-            }
-
-            const index = this.schemes.findIndex(s => s.id === scheme.id)
-            if (index !== -1) {
-              this.schemes[index] = {
-                ...this.schemes[index],
-                reviewRecords: [...this.schemes[index].reviewRecords, reviewRecord],
-                updatedAt: Date.now()
-              }
-              this.save()
-              this.render()
-            }
-          }
+          this.applyReviewConclusion(scheme.id, conclusion, reviewer, comment || '')
         })
 
         document.getElementById('wb-btn-add-progress')?.addEventListener('click', () => {
@@ -3237,23 +3332,7 @@ class App {
             return
           }
 
-          const progress: AdjustmentProgress = {
-            id: generateId(),
-            timestamp: Date.now(),
-            content,
-            operator
-          }
-
-          const index = this.schemes.findIndex(s => s.id === scheme.id)
-          if (index !== -1) {
-            this.schemes[index] = {
-              ...this.schemes[index],
-              adjustmentProgress: [...this.schemes[index].adjustmentProgress, progress],
-              updatedAt: Date.now()
-            }
-            this.save()
-            this.render()
-          }
+          this.addSchemeProgress(scheme.id, content, operator)
         })
 
         document.getElementById('wb-btn-gen-summary')?.addEventListener('click', () => {
@@ -3310,9 +3389,19 @@ class App {
           this.executionFilters.riskLevel = (e.target as HTMLSelectElement).value as RiskLevel | ''
           this.render()
         })
+        document.getElementById('exec-filter-status')?.addEventListener('change', (e) => {
+          this.executionFilters.status = (e.target as HTMLSelectElement).value as ExecutionStatus | ''
+          this.render()
+        })
         document.getElementById('exec-filter-executor')?.addEventListener('input', (e) => {
           this.executionFilters.executor = (e.target as HTMLInputElement).value.trim()
           this.render()
+          // 重渲染会重建输入框，恢复焦点与光标位置避免输入中断
+          const input = document.getElementById('exec-filter-executor') as HTMLInputElement
+          if (input) {
+            input.focus()
+            input.setSelectionRange(input.value.length, input.value.length)
+          }
         })
 
         document.querySelectorAll('[data-exec-id]').forEach(item => {

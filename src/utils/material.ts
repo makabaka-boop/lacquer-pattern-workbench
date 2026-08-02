@@ -7,17 +7,24 @@ export function generateMaterialSummary(schemes: PatternScheme[], executionOrder
   lineMethods: { method: string; count: number }[]
   totalSchemes: number
   totalHours: number
+  totalEstimatedHours: number
   boxTypeSummary: { type: string; count: number }[]
   executableSchemes: PatternScheme[]
   allFinalizedSchemes: PatternScheme[]
   excludedSchemes: { name: string; reasons: string[] }[]
 } {
-  const completedExecutionSchemeIds = new Set(
-    executionOrders.filter(e => e.status === '已完成').map(e => e.schemeId)
-  )
+  // 以每个方案的当前（最新）试制任务为准：
+  // 只有「已定稿且当前任务已完成」才算完成试制验证；存在需返工/执行中的新任务时不得计入
+  const latestOrderByScheme = new Map<string, ExecutionOrder>()
+  executionOrders.forEach(o => {
+    const prev = latestOrderByScheme.get(o.schemeId)
+    if (!prev || o.createdAt >= prev.createdAt) {
+      latestOrderByScheme.set(o.schemeId, o)
+    }
+  })
 
-  const allFinalizedSchemes = schemes.filter(s => 
-    s.status === '已定稿' && completedExecutionSchemeIds.has(s.id)
+  const allFinalizedSchemes = schemes.filter(s =>
+    s.status === '已定稿' && latestOrderByScheme.get(s.id)?.status === '已完成'
   )
 
   const finalizedSchemes = allFinalizedSchemes.filter(s => {
@@ -30,8 +37,12 @@ export function generateMaterialSummary(schemes: PatternScheme[], executionOrder
     .map(s => {
       const readiness = getSchemeReadiness(s)
       const reasons: string[] = []
-      const hasCompletedExecution = completedExecutionSchemeIds.has(s.id)
-      if (!hasCompletedExecution) reasons.push('试制任务尚未完成')
+      const latestOrder = latestOrderByScheme.get(s.id)
+      if (!latestOrder) {
+        reasons.push('尚未生成试制任务')
+      } else if (latestOrder.status !== '已完成') {
+        reasons.push(`试制验证未完成（当前任务状态：${latestOrder.status}）`)
+      }
       if (readiness.blockingReasons.length > 0) reasons.push(...readiness.blockingReasons)
       if (readiness.hasMissingInfo) reasons.push('存在缺失的必填信息')
       if (readiness.hasDurationOverflow) reasons.push(`预计时长 ${s.durationHours}h 超出建议上限`)
@@ -49,6 +60,7 @@ export function generateMaterialSummary(schemes: PatternScheme[], executionOrder
   const lineMethodMap = new Map<string, number>()
   const boxTypeMap = new Map<string, number>()
   let totalHours = 0
+  let totalEstimatedHours = 0
 
   finalizedSchemes.forEach(scheme => {
     const mc = scheme.mainColor.name
@@ -72,7 +84,10 @@ export function generateMaterialSummary(schemes: PatternScheme[], executionOrder
 
     boxTypeMap.set(scheme.boxType, (boxTypeMap.get(scheme.boxType) || 0) + 1)
 
-    totalHours += scheme.durationHours
+    // 排期工时按试制记录修正：取预计时长与累计实际工时（含返工耗时）的较大者，避免偏乐观
+    const actualHours = latestOrderByScheme.get(scheme.id)?.totalActualHours ?? 0
+    totalEstimatedHours += scheme.durationHours
+    totalHours += Math.max(scheme.durationHours, actualHours)
   })
 
   const mainColors: MaterialSummary[] = Array.from(mainColorMap.entries()).map(([color, data]) => ({
@@ -97,6 +112,7 @@ export function generateMaterialSummary(schemes: PatternScheme[], executionOrder
     lineMethods,
     totalSchemes: finalizedSchemes.length,
     totalHours,
+    totalEstimatedHours,
     boxTypeSummary,
     executableSchemes: finalizedSchemes,
     allFinalizedSchemes,
