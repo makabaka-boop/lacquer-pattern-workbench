@@ -145,6 +145,28 @@ export interface CheckResult {
   message: string
 }
 
+export type ImportIssueSeverity = 'error' | 'warning' | 'info'
+
+// 单条导入问题。error=违反《漆艺方案归档/API v1》契约、方案被拒收；
+// warning=已按契约自动修正但需人工复核；info=保留原值但提示缺失字段。
+export interface ImportIssue {
+  // 源数组中的 0 基下标；-1 表示批次级别问题（如整体重复 id 统计）。
+  index: number
+  schemeName: string
+  field: string
+  severity: ImportIssueSeverity
+  action: 'rejected' | 'corrected' | 'flagged'
+  message: string
+}
+
+export interface ImportReport {
+  schemes: PatternScheme[]
+  issues: ImportIssue[]
+  totalInput: number
+  importedCount: number
+  rejectedCount: number
+}
+
 export interface MaterialSummary {
   color: string
   count: number
@@ -193,6 +215,9 @@ export interface ExecutionOrder {
   updatedAt: number
   startedAt: number | null
   completedAt: number | null
+  // 被"重新生成任务"取代的旧任务打上时间戳归档：保留审计但不再作为当前任务参与列表/筛选/统计，
+  // 保证同一方案任意时刻只有一个当前任务（ExecutionOrderSnapshotV1 快照唯一）。
+  supersededAt: number | null
   testRecords: TestRecord[]
   missingInfo: string[]
   adjustmentReasons: AdjustmentReason[]
