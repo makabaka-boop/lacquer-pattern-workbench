@@ -44,7 +44,7 @@ export function checkSingleScheme(scheme: PatternScheme): CheckResult[] {
     results.push({
       id: `coating-missing-${scheme.id}`,
       type: 'error',
-      message: '罩面次数未填写或无效'
+      message: '罩面次数未填写或无效（必须为大于 0 的整数）'
     })
   }
 

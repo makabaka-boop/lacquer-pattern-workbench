@@ -1,4 +1,5 @@
 import type { PatternScheme, ReviewRecord, FieldChange, AdjustmentReason, AdjustmentProgress, ExecutionOrder, TestRecord } from '../types'
+import { ARCHIVE_VERSION_V1, EXECUTION_SNAPSHOT_VERSION_V1 } from '../types'
 import { COLORS, BOX_TYPES } from '../constants'
 import { generateId } from './storage'
 
@@ -186,7 +187,7 @@ function createFinalizedSummary(schemeIndex: number) {
 export function createSampleSchemes(): PatternScheme[] {
   const now = Date.now()
 
-  const baseSchemes: Omit<PatternScheme, 'reviewRecords' | 'fieldChanges' | 'adjustmentReasons' | 'adjustmentProgress' | 'finalizedSummary'>[] = [
+  const baseSchemes: Omit<PatternScheme, 'reviewRecords' | 'fieldChanges' | 'adjustmentReasons' | 'adjustmentProgress' | 'finalizedSummary' | 'archiveVersion' | 'schemeId'>[] = [
     {
       id: generateId(),
       name: '朱砂描金方盒',
@@ -306,14 +307,20 @@ export function createSampleSchemes(): PatternScheme[] {
     }
   ]
 
-  return baseSchemes.map((base, index) => ({
-    ...base,
-    reviewRecords: createSampleReviews(index),
-    fieldChanges: createSampleFieldChanges(index),
-    adjustmentReasons: createSampleAdjustmentReasons(index),
-    adjustmentProgress: createSampleAdjustmentProgress(index),
-    finalizedSummary: createFinalizedSummary(index)
-  }))
+  return baseSchemes.map((base, index) => {
+    const id = base.id
+    return {
+      ...base,
+      id,
+      schemeId: id,
+      archiveVersion: ARCHIVE_VERSION_V1,
+      reviewRecords: createSampleReviews(index),
+      fieldChanges: createSampleFieldChanges(index),
+      adjustmentReasons: createSampleAdjustmentReasons(index),
+      adjustmentProgress: createSampleAdjustmentProgress(index),
+      finalizedSummary: createFinalizedSummary(index)
+    }
+  })
 }
 
 function createSampleTestRecords(orderIndex: number): TestRecord[] {
@@ -466,7 +473,9 @@ export function createSampleExecutionOrders(schemes: PatternScheme[]): Execution
 
     orders.push({
       id: generateId(),
-      schemeId: scheme.id,
+      snapshotVersion: EXECUTION_SNAPSHOT_VERSION_V1,
+      schemeId: scheme.schemeId,
+      schemeSnapshot: { ...scheme },
       schemeName: scheme.name,
       status,
       boxType: scheme.boxType,
@@ -486,6 +495,7 @@ export function createSampleExecutionOrders(schemes: PatternScheme[]): Execution
       completedAt,
       testRecords,
       missingInfo,
+      missingInfoSnapshotAt: now - 86400000 * (index + 1),
       adjustmentReasons,
       adjustmentProgress,
       currentExecutor,
